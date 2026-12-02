@@ -1,0 +1,12 @@
+{
+  "name": "OpenMicroDuck 横屏遥控",
+  "short_name": "Duck RC",
+  "description": "OpenMicroDuck 8090 横屏手柄控制页",
+  "start_url": "/",
+  "scope": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#ecf6ff",
+  "theme_color": "#2b7fc4",
+  "lang": "zh-CN"
+}

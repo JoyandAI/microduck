@@ -142,3 +142,6 @@ kbd { font: inherit; border: 1px solid var(--line); border-bottom-width: 2px; bo
 .log-line.warn .log-msg { color: #e6c07b; }
 .log-line.info .log-msg { color: #d7e4f0; }
 label { display: inline-flex; gap: .35rem; align-items: center; color: var(--muted); font-size: 13px; }
+
+/* 本地补充（OpenMicroDuck 8090 静态版）：按钮行后面紧跟读数卡片时，留一点空隙，否则贴着难看 */
+.row + .metrics { margin-top: 1rem; }

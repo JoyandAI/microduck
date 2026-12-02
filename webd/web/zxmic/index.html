@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本机麦克风 → 小智</title>
+<!--
+  这个页面必须用 HTTPS 打开（8443），因为浏览器只有在「安全上下文」里才允许用麦克风。
+  证书是板子自己签的，第一次会提示不安全 —— 点「高级」→「继续前往」即可。
+
+  它把电脑/手机的麦克风录成 16kHz 单声道 PCM，走 wss 送到板子上的 mic-bridge.py，
+  再灌进 PipeWire 的虚拟麦克风，小智（py-xiaozhi）就从这里听到你说话。
+  鸭子的扬声器照常播小智的回答。
+-->
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: #0b1017; color: #e6f0fa;
+    font: 15px/1.6 system-ui, -apple-system, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  }
+  .card { width: min(92vw, 460px); padding: 26px 24px 22px; border-radius: 16px;
+          background: #121a24; box-shadow: 0 20px 60px rgba(0,0,0,.5); border: 1px solid #22303f; }
+  h1 { font-size: 19px; margin: 0 0 4px; }
+  .sub { color: #8fa8c0; font-size: 13px; margin: 0 0 18px; }
+  #status { font-size: 14px; color: #cfe6f8; margin-bottom: 10px; }
+  #src { display: inline-flex; align-items: center; gap: 7px; margin: 0 0 14px; padding: 5px 11px;
+         border-radius: 999px; background: #1b2735; color: #cfe6f8; font-size: 12px; }
+  #src i { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; display: inline-block; }
+  #src.local i { background: #f59e0b; }
+  #meter { height: 10px; border-radius: 6px; background: #1b2735; overflow: hidden; margin-bottom: 16px; }
+  #meter i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg,#2b6cb0,#22c55e); transition: width .08s linear; }
+  .row { display: flex; gap: 10px; }
+  button { flex: 1; font: inherit; padding: 10px 14px; border-radius: 10px; cursor: pointer;
+           border: 1px solid #2b6cb0; background: #2b6cb0; color: #fff; }
+  button.secondary { background: transparent; color: #cfe6f8; border-color: #33475b; }
+  button:disabled { opacity: .45; cursor: default; }
+  .hint { margin-top: 16px; font-size: 12px; color: #7f95ab; }
+  code { background: #1b2735; padding: 1px 5px; border-radius: 4px; }
+</style>
+
+<div class="card">
+  <h1>本机麦克风 → 小智</h1>
+  <p class="sub">声音从这台设备（电脑 / 手机）的麦克风进，回答从鸭子的喇叭出。<br>点「← 返回控制页」回去（电脑上会直接关掉这个小窗口）。</p>
+  <div id="status">未开始</div>
+  <div id="src"><i></i><span>板载麦克风</span></div>
+  <div id="meter"><i></i></div>
+  <div class="row">
+    <button id="start">开始说话</button>
+    <button id="stop" class="secondary" disabled>停止</button>
+  </div>
+  <p class="hint">
+    这个页面开着的时候，鸭子会「听这台设备」；点停止只是暂停录音，<b>来源不会自动切回板载</b>（要回板载请在控制页点「板载麦克风」）。<br>
+    第一次打开如果提示「连接不是私密连接」，点 <b>高级 → 继续前往</b>（板子用的是自签名证书）。
+  </p>
+  <p class="hint"><a id="back" href="#" style="color:#7fb2e5">← 返回控制页</a></p>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var RATE = 16000;
+  var statusEl = document.getElementById('status');
+  var meterEl = document.querySelector('#meter i');
+  var startBtn = document.getElementById('start');
+  var stopBtn = document.getElementById('stop');
+
+  // 按设备命名：手机上是「手机麦克风」，电脑上是「电脑麦克风」
+  // 判断当前是手机还是电脑（启发式，不做机型识别）：
+  //   1) UA 里出现 iPhone/iPad/Android Mobile → 手机
+  //   2) 主指针是「粗指针」（触屏）且宽度 < 900 → 手机（iPad / 平板走这条）
+  //   3) 手动覆盖：在地址后加 ?dev=phone 或 ?dev=pc
+  var UA_MOBILE = /iPhone|iPad|iPod|Android.*Mobile|Mobile Safari/i.test(navigator.userAgent);
+  var COARSE = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  var IS_PHONE = UA_MOBILE || (COARSE && window.innerWidth < 900);
+  var qdev = '';
+  try { qdev = (new URLSearchParams(location.search)).get('dev') || ''; } catch (e) {}
+  if (qdev === 'phone') IS_PHONE = true;
+  if (qdev === 'pc') IS_PHONE = false;
+  var DEV = IS_PHONE ? '手机麦克风' : '电脑麦克风';
+  document.title = DEV + ' → 小智';
+  var h1El = document.querySelector('h1');
+  if (h1El) h1El.textContent = DEV + ' → 小智';
+
+  // 收音状态条：跟板子核对当前是谁在收音（板载 / 本机）
+  var srcEl = document.getElementById('src');
+  var srcText = srcEl.querySelector('span');
+  function paintSrc(clients) {
+    var local = clients > 0;
+    srcEl.className = local ? '' : 'local';
+    srcText.textContent = local ? (DEV + ' · 录音中') : (DEV + ' · 未开始');
+  }
+  function refreshSrc() {
+    try {
+      fetch('/zx/health', { cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (d) { paintSrc(d.clients || 0); })
+        .catch(function () {});
+    } catch (e) {}
+  }
+  refreshSrc();
+  setInterval(refreshSrc, 4000);
+  var ctx = null, stream = null, node = null, source = null, ws = null, timer = 0;
+
+  // 返回控制页（这个页面在 8444，控制页在 8090）；被嵌在浮层里时不需要这个链接
+  if (window.top !== window.self) {
+    var backEl = document.getElementById('back');
+    if (backEl && backEl.parentNode) backEl.parentNode.style.display = 'none';
+  } else {
+    var backEl = document.getElementById('back');
+    backEl.href = 'http://' + location.hostname + ':8090/#zx';
+    // 电脑端是小窗口（有 opener）：点「返回」直接关掉这个窗口，别在窗口里再加载控制页
+    backEl.addEventListener('click', function (ev) {
+      var hasOpener = false;
+      try { hasOpener = !!(window.opener && !window.opener.closed); } catch (e) {}
+      if (!hasOpener) return;
+      ev.preventDefault();
+      try { window.close(); } catch (e) {}
+    });
+  }
+
+  function say(t) { statusEl.textContent = t; }
+
+  function wsURL() {
+    var scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    return scheme + location.host + '/zx/mic?dev=' + (DEV === '手机麦克风' ? 'phone' : 'pc');
+  }
+
+  function floatToInt16(buf) {
+    var out = new Int16Array(buf.length);
+    for (var i = 0; i < buf.length; i++) {
+      var s = Math.max(-1, Math.min(1, buf[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+
+  function sendLevel(buf) {
+    var peak = 0;
+    for (var i = 0; i < buf.length; i += 8) {
+      var v = Math.abs(buf[i]);
+      if (v > peak) peak = v;
+    }
+    meterEl.style.width = Math.min(100, Math.round(peak * 100)) + '%';
+  }
+
+  function openWSOnce() {
+    return new Promise(function (resolve, reject) {
+      var s = new WebSocket(wsURL());
+      s.binaryType = 'arraybuffer';
+      s.onopen = function () { resolve(s); };
+      s.onerror = function () { reject(new Error('连不上板子（/zx/mic）')); };
+      s.onclose = function () {
+        if (ws === s) { ws = null; say('连接断了，点「开始说话」重连'); stopAll(true); }
+      };
+    });
+  }
+
+  // 板子刚重启 / nginx 还没起来时 WS 会连不上：自动重试 3 次（约 4 秒）再报错
+  async function openWS() {
+    for (var i = 1; i <= 3; i++) {
+      try {
+        return await openWSOnce();
+      } catch (e) {
+        if (i < 3) {
+          say('正在连接板子…（第 ' + (i + 1) + ' 次）');
+          await new Promise(function (r) { setTimeout(r, 1200); });
+        }
+      }
+    }
+    throw new Error('连不上板子（/zx/mic）—— 板子可能刚重启，等 5 秒再点一次「开始说话」，或刷新本页');
+  }
+
+  async function start() {
+    startBtn.disabled = true;
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('这个浏览器不支持麦克风，或页面不是 HTTPS');
+      }
+      say('正在申请麦克风权限…');
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      say('正在连接板子…');
+      ws = await openWS();
+      ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: RATE });
+      if (ctx.state === 'suspended') await ctx.resume();
+      source = ctx.createMediaStreamSource(stream);
+      // 4096 帧 @16k ≈ 256ms，够稳
+      node = ctx.createScriptProcessor(4096, 1, 1);
+      node.onaudioprocess = function (ev) {
+        var buf = ev.inputBuffer.getChannelData(0);
+        sendLevel(buf);
+        if (ws && ws.readyState === 1) ws.send(floatToInt16(buf).buffer);
+      };
+      source.connect(node);
+      node.connect(ctx.destination);
+      say('正在用这台设备的麦克风说话…');
+      stopBtn.disabled = false;
+      timer = setInterval(function () { if (ws && ws.readyState === 1) ws.send('ping'); }, 10000);
+    } catch (e) {
+      say('打不开麦克风：' + (e.message || e));
+      startBtn.disabled = false;
+      stopAll(true);
+    }
+  }
+
+  function stopAll(keepMessage) {
+    clearInterval(timer); timer = 0;
+    if (node) { try { node.disconnect(); } catch (e) {} node = null; }
+    if (source) { try { source.disconnect(); } catch (e) {} source = null; }
+    if (ctx) { try { ctx.close(); } catch (e) {} ctx = null; }
+    if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+    if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+    meterEl.style.width = '0%';
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    if (!keepMessage) say('已停止。仍在「本机麦克风」模式（板载麦没开）：再点「开始说话」继续，或用「← 返回控制页」切回板载。');
+  }
+
+  startBtn.addEventListener('click', start);
+  stopBtn.addEventListener('click', function () { stopAll(); });
+  window.addEventListener('beforeunload', function () { stopAll(true); });
+})();
+</script>
+</html>

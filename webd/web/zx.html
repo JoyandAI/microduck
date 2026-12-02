@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>小智AI语音控制</title>
+<!--
+  这个页面就是「小智AI语音控制」框里显示的画布。
+  它用 noVNC 的 RFB 模块（/zx/ 由 nginx 指到系统里的 noVNC 目录）把板子上的
+  Xvfb :97 画面实时串过来，所以看到的就是 py-xiaozhi 原本那个上位机窗口，点按可直接操作。
+
+  依赖：
+    /zx/core/rfb.js   ← nginx alias 到 /usr/share/novnc/core/rfb.js
+    /zx/websockify    ← nginx 反代到 127.0.0.1:6080（websockify → x11vnc 5900）
+-->
+<style>
+  html, body { height: 100%; margin: 0; background: #ffffff; overflow: hidden; }
+  #screen { position: absolute; inset: 0; background: #ffffff; }
+  #screen canvas { display: block; }
+  #tip {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: 16px; text-align: center; background: #f7f8fa; color: #33506b;
+    font: 14px/1.6 system-ui, -apple-system, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  }
+  #tip[hidden] { display: none; }
+  #tip p { margin: 0 0 10px; }
+  #retry {
+    font: inherit; padding: 6px 18px; border-radius: 8px; cursor: pointer;
+    border: 1px solid #2b6cb0; background: #2b6cb0; color: #fff;
+  }
+  #retry:hover { filter: brightness(1.08); }
+</style>
+
+<div id="screen"></div>
+<div id="tip"><div><p id="msg">正在连接小智…</p><button id="retry" type="button">重连</button></div></div>
+
+<script type="module">
+  import RFB from '/zx/core/rfb.js';
+
+  const screen = document.getElementById('screen');
+  const tip = document.getElementById('tip');
+  const msg = document.getElementById('msg');
+  const retry = document.getElementById('retry');
+
+  let rfb = null;
+  let retryTimer = 0;
+
+  function wsURL() {
+    const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    return scheme + location.host + '/zx/websockify';
+  }
+
+  function show(text) {
+    msg.textContent = text;
+    tip.hidden = false;
+  }
+
+  function set(obj, key, value) {
+    try { obj[key] = value; } catch (e) { /* 老版本 noVNC 没有这个属性，忽略 */ }
+  }
+
+  function connect() {
+    clearTimeout(retryTimer);
+    show('正在连接小智…');
+    try {
+      rfb = new RFB(screen, wsURL(), { credentials: { password: '' } });
+    } catch (e) {
+      show('连接失败：' + (e && e.message ? e.message : e));
+      return;
+    }
+    set(rfb, 'scaleViewport', true);   // 画面自适应这个框
+    set(rfb, 'resizeSession', false);  // 不去改板子上的分辨率
+    set(rfb, 'clipViewport', false);
+    set(rfb, 'focusOnClick', true);
+    set(rfb, 'showDotCursor', true);
+
+    rfb.addEventListener('connect', () => {
+      tip.hidden = true;
+      // 把画布真实比例告诉外层页面，框就能严丝合缝跟着画面，不留黑边
+      const canvas = screen.querySelector('canvas');
+      if (canvas && window.parent !== window) {
+        try {
+          window.parent.postMessage({ type: 'zx:aspect', w: canvas.width, h: canvas.height }, '*');
+        } catch (e) { /* 同源才发得出去，忽略 */ }
+      }
+    });
+    rfb.addEventListener('disconnect', (ev) => {
+      const clean = ev && ev.detail && ev.detail.clean;
+      rfb = null;
+      show(clean ? '已断开，3 秒后重连…' : '连接断了，3 秒后重连…');
+      retryTimer = setTimeout(connect, 3000);
+    });
+  }
+
+  retry.addEventListener('click', () => {
+    if (rfb) { try { rfb.disconnect(); } catch (e) {} }
+    connect();
+  });
+
+  // 页面切到后台时断开，回来再连，省板子 CPU
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimeout(retryTimer);
+      if (rfb) { try { rfb.disconnect(); } catch (e) {} }
+    } else if (!rfb) {
+      connect();
+    }
+  });
+
+  connect();
+</script>
+</html>

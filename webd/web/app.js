@@ -52,6 +52,9 @@ function call(method, params, notify) {
   });
 }
 
+/* 让功能脚本（quack.js 等）复用同一个 /ws 连接：暴露 JSON-RPC 调用 */
+window.__duckRpc = call;
+
 function fmt(n, digits) {
   if (typeof n !== "number" || !Number.isFinite(n)) return "—";
   return n.toFixed(digits);

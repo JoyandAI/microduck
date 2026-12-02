@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- 摄像头画面方向：landscape（横屏）/ portrait（竖屏）。
+     这块卡原来装的是竖屏版（rotate 90° + 宽高互换），现改为横屏。
+     旋转角度可在下面 duck-cam-rot 里改（0 / 90 / 180 / 270），也可临时用 ?rot=0 试。
+     180°：本机摄像头是上下颠倒装的，横屏版用它把画面转正（不改变宽高）。 -->
+<meta name="duck-cam-layout" content="landscape">
+<meta name="duck-cam-rot" content="180">
+<title>摄像头（横屏）</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden;
+            font:13px/1.4 ui-sans-serif,system-ui,sans-serif;color:#ddd}
+  #wrap{position:absolute;inset:0;overflow:hidden;background:#000}
+  /* 横屏版不做 90° 旋转；本机摄像头是上下颠倒装的，默认用 rotate(180deg) 把画面转正。
+     旋转 180° 不改变宽高，画面仍是 16:9。
+     不要改用 v4l2 的 horizontal_flip/vertical_flip：那是 ISP 级翻转，实测会把颜色弄偏（发蓝），
+     而且 3A 重启会复位；放在页面里做，颜色不受影响，也不占 CPU。
+     宽高、left/top、transform 全部由 fitVideo() 按视频真实分辨率和 ROT 算：
+     绝对定位，不参与父容器排版，也就不会被 flex 压缩。
+     下面的 100% 只是 JS 没跑起来时的兜底。 */
+  video{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
+        display:block;background:#000;transform:rotate(180deg)}
+  #mask{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+        background:#000;color:#999;text-align:center;padding:1rem;font-size:14px}
+  #mask.hide{display:none}
+</style>
+<div id="wrap">
+  <video id="v" autoplay muted playsinline></video>
+  <div id="mask">连接中…</div>
+</div>
+<script>
+(function(){
+"use strict";
+var v=document.getElementById('v'), mask=document.getElementById('mask');
+var ws=null, pc=null, sid=null, ok=false, retry=0, timer=null;
+var URL_SIG='ws://'+location.hostname+':8443';
+
+/* 画面旋转角度：默认取 <meta name="duck-cam-rot">，可以用 ?rot=0/90/180/270 临时试。
+   90/270 时宽高要互换（竖着显示），0/180 不换（横着显示）。 */
+var ROT=(function(){
+  var r=180;
+  var m=document.querySelector('meta[name="duck-cam-rot"]');
+  if(m){ var x=parseInt(m.getAttribute('content'),10); if(!isNaN(x)) r=x; }
+  try{
+    var q=new URLSearchParams(location.search).get('rot');
+    if(q!==null&&q!==''){ var y=parseInt(q,10); if(!isNaN(y)) r=y; }
+  }catch(e){}
+  r=((r%360)+360)%360;
+  return (r===90||r===180||r===270)?r:0;
+})();
+
+function M(t){ if(!mask)return; if(t===null){mask.classList.add('hide');} else {mask.textContent=t;mask.classList.remove('hide');} }
+function S(o){ if(ws&&ws.readyState===1) ws.send(JSON.stringify(o)); }
+
+/* 横屏：显示宽 = 视频宽，显示高 = 视频高；旋转 180° 不改变宽高，只把上下颠倒的画面转正。
+   竖屏（90/270）：显示宽 = 视频高，显示高 = 视频宽。
+   按容器算一个正好装下的尺寸，再放大约 0.6%（几个像素）当裁边余量：
+   父页面的框是整数像素、比例不可能与视频完全相等，不留这点余量，
+   左边/上边就会露出 1~2px 的黑线。这点余量肉眼看不出来。
+   然后用 left/top 摆到正中间；旋转都绕自身中心，中心不动。
+   最后把显示比例告诉父页面，让外层框也变成同样的形状。 */
+function fitVideo(){
+  var vw=v.videoWidth, vh=v.videoHeight;
+  if(!vw||!vh) return;
+  var W=document.documentElement.clientWidth||window.innerWidth;
+  var H=document.documentElement.clientHeight||window.innerHeight;
+  if(!W||!H) return;
+  var swap=(ROT===90||ROT===270);
+  var dw=swap?vh:vw, dh=swap?vw:vh;
+  var s=Math.min(W/dw, H/dh)*1.006;
+  var w=Math.ceil(vw*s), h=Math.ceil(vh*s);   /* 元素本身始终按视频真实宽高缩放 */
+  v.style.width=w+'px';
+  v.style.height=h+'px';
+  v.style.left=Math.floor((W-w)/2)+'px';
+  v.style.top=Math.floor((H-h)/2)+'px';
+  v.style.transform='rotate('+ROT+'deg)';
+  window.duckCamAspect={w:dw,h:dh};
+  try{ window.parent.postMessage({type:'duckcam:aspect',w:dw,h:dh},'*'); }catch(e){}
+}
+window.addEventListener('resize',fitVideo);
+v.addEventListener('loadedmetadata',fitVideo);
+v.addEventListener('loadeddata',fitVideo);
+v.addEventListener('playing',fitVideo);
+v.addEventListener('resize',fitVideo);
+function cleanup(){
+  if(timer){clearTimeout(timer);timer=null;}
+  if(pc){try{pc.close();}catch(e){}pc=null;}
+  if(ws){try{ws.onclose=null;ws.close();}catch(e){}ws=null;}
+  sid=null;ok=false;
+}
+function scheduleRetry(reason){
+  cleanup(); v.srcObject=null;
+  if(retry>=15){M('连接失败（已重试 '+retry+' 次）：'+reason);return;}
+  retry++; M('连接中…（第 '+retry+' 次）');
+  timer=setTimeout(function(){start();},2000);
+}
+function start(){
+  cleanup(); M('连接信令…');
+  try{ ws=new WebSocket(URL_SIG); }catch(e){ scheduleRetry('WebSocket: '+e.message); return; }
+  ws.onopen=function(){ M('信令已连，协商中…'); };
+  ws.onclose=function(){ if(!ok) scheduleRetry('信令断开'); };
+  ws.onmessage=function(ev){
+    var m; try{ m=JSON.parse(ev.data); }catch(e){ return; }
+    if(m.type==='welcome'){ S({type:'list'}); }
+    else if(m.type==='list'){
+      var p=m.producers&&m.producers[0];
+      if(!p){ scheduleRetry('没有视频流'); return; }
+      S({type:'startSession', peerId:p.id});
+    }
+    else if(m.type==='sessionStarted'){
+      sid=m.sessionId;
+      pc=new RTCPeerConnection();
+      window.__pc=pc;   /* 给左上角帧率角标用：getStats() 需要这条连接 */
+      pc.ontrack=function(e){
+        if(e.streams&&e.streams[0]){
+          v.srcObject=e.streams[0];
+          var pr=v.play(); if(pr&&pr.catch) pr.catch(function(){});
+          ok=true; retry=0; M(null); fitVideo();
+        }
+      };
+      pc.onicecandidate=function(e){
+        if(e.candidate&&sid) S({type:'peer',sessionId:sid,
+          ice:{candidate:e.candidate.candidate,sdpMLineIndex:e.candidate.sdpMLineIndex}});
+      };
+      pc.onconnectionstatechange=function(){
+        if(!pc)return;
+        var s=pc.connectionState;
+        if(s==='connected'){ok=true;retry=0;M(null);}
+        else if(s==='failed'){scheduleRetry('WebRTC failed');}
+      };
+    }
+    else if(m.type==='peer'){
+      if(m.sdp&&pc){
+        pc.setRemoteDescription(m.sdp)
+          .then(function(){return pc.createAnswer();})
+          .then(function(a){ return pc.setLocalDescription(a).then(function(){
+            S({type:'peer',sessionId:sid,sdp:{type:'answer',sdp:a.sdp}});
+            M('协商完成，等待画面…');
+          });})
+          .catch(function(e){ scheduleRetry('协商失败: '+e.message); });
+      } else if(m.ice&&pc){
+        try{ pc.addIceCandidate({candidate:m.ice.candidate,sdpMLineIndex:m.ice.sdpMLineIndex}).catch(function(){}); }catch(e){}
+      }
+    }
+    else if(m.type==='endSession'){ scheduleRetry('会话结束'); }
+  };
+}
+window.duckCamRestart=function(){ retry=0; start(); };
+start();
+})();
+</script>
+<div id="fpsbd" style="position:fixed;left:8px;top:8px;padding:4px 8px;background:rgba(0,0,0,.65);color:#0f0;font:14px/1.45 ui-monospace,Consolas,monospace;border-radius:4px;z-index:9">-- fps</div>
+<script>
+/* 左上角帧率角标：用 getStats() 里 inbound-rtp 的 framesDecoded 差值算，
+   看到的是浏览器真正解出来的帧率 + 实时码率。画面卡不卡先看这个数：
+   掉到 15 以下 = 采集/编码跟不上；稳在 29~30 但画面顿 = 网络。 */
+(function(){
+var el=document.getElementById('fpsbd'), lastFrames=0, lastTs=0, lastBytes=0;
+setInterval(function(){
+  var p=window.__pc;
+  if(!p||!p.getStats) return;
+  p.getStats().then(function(rs){
+    rs.forEach(function(r){
+      if(r.type!=='inbound-rtp'||r.kind!=='video') return;
+      var t=r.timestamp;
+      if(lastTs>0 && r.framesDecoded>=lastFrames){
+        var f=(r.framesDecoded-lastFrames)*1000/(t-lastTs);
+        var kb=(r.bytesReceived-lastBytes)*8/(t-lastTs);
+        el.textContent=f.toFixed(1)+' fps  '+(r.frameWidth||0)+'x'+(r.frameHeight||0)+'  '+Math.round(kb)+' kbps';
+      }
+      lastFrames=r.framesDecoded; lastTs=t; lastBytes=r.bytesReceived;
+    });
+  }).catch(function(){});
+},1000);
+})();
+</script>
+<script src=/features/i18n.js></script></html>

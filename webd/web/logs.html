@@ -1,9 +1,21 @@
 <!doctype html>
 <html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/duck-rc.webmanifest"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="Duck RC"><meta name="theme-color" content="#ecf6ff"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>OpenMicroDuck</title>
 <link rel="stylesheet" href="/style.css">
+<script src="/features/tof8x8.js?v=1"></script>
+<script src="/features/battery.js"></script>
+<script src="/features/i18n.js"></script>
+<script src="/features/tutorial.js"></script>
+<script src="/features/cal-all.js"></script>
+<script src="/features/cal-remove-save.js"></script>
+<script src="/features/cal-rename.js"></script>
+<script src="/features/duck-model.js"></script>
+<script src="/features/landscape.js"></script>
+<script src="/features/duck-power.js"></script>
+<script src="/features/quack.js"></script>
+<script src="/features/xiaozhi.js?v=14"></script>
 <main class="logs-page">
 <header>
   <div><small>进程日志</small><h1>OpenMicroDuck</h1></div>
@@ -50,5 +62,6 @@
 <section class="log-wrap">
   <pre class="log" id="log"></pre>
 </section>
+<section id="duck-camera" class="dc-sec"> <h2>摄像头</h2> <div class="dc-wrap"><iframe id="dc-frame" data-cam-src="/cam2/?v=2" allow="autoplay; fullscreen" allowfullscreen></iframe></div> <div class="dc-bar"> <button id="dc-btn" class="dc-btn">重新连接</button> <span id="dc-st" class="dc-st">已自动连接</span> </div> <p class="hint">画面来自 mediad 的 WebRTC 流。若黑屏点「重新连接」。</p> </section> <style> .dc-sec{margin-top:1rem} /* 默认按 9:16 竖屏兜底；真正的宽高由下面的 JS 按画面比例算，框永远贴着画面，    不和画面打架，所以不会出现黑边，也不会把画面裁掉。    这里刻意不留圆角：iframe 是独立文档，圆角裁切会在四个角留一圈 1px 的黑色描边。 */ .dc-wrap{position:relative;margin:0 auto;height:min(82vh,860px);aspect-ratio:9/16;max-width:100%;          background:#000;border-radius:0;overflow:hidden} .dc-wrap iframe{position:absolute;inset:0;width:100%;height:100%;border:0;display:block} .dc-bar{display:flex;gap:.8rem;align-items:center;justify-content:center;flex-wrap:wrap;margin-top:.6rem} .dc-btn{font:inherit;padding:.45rem 1.1rem;border-radius:6px;border:1px solid #2b6cb0;background:#2b6cb0;color:#fff;cursor:pointer} .dc-btn:hover{filter:brightness(1.08)} .dc-st{font-size:12px;opacity:.7} </style> <script> (function(){ /* 摄像头画面只在控制页（/）出现：标定/舵机/日志页把整块删掉，    连 /cam2/ 和 8443 的 WebRTC 都不连，省 mediad 的 CPU */ if(location.pathname!=="/"&&location.pathname!=="/index.html"){   var dm=document.getElementById("duck-camera");   if(dm)dm.remove();   return; } var f=document.getElementById("dc-frame"); if(f&&!f.getAttribute("src"))f.src=f.getAttribute("data-cam-src")||"/cam2/?v=2"; var btn=document.getElementById("dc-btn"); var st=document.getElementById("dc-st"); var wrap=document.querySelector(".dc-wrap"); if(!f||!btn||!wrap)return; var AR={w:9,h:16};                      /* 画面宽:高，先用 9:16 竖屏 */  function fit(){   var host=wrap.parentNode;               /* section 的可用宽度 */   var availW=host.clientWidth||host.getBoundingClientRect().width||0;   var availH=Math.min(window.innerHeight*0.82,860);   var r=AR.w/AR.h;   var w=availW, h=w/r;   if(h>availH){ h=availH; w=h*r; }        /* 高度封顶后，宽度按比例缩 */   wrap.style.width=Math.floor(w)+"px";   wrap.style.height=Math.floor(h)+"px"; } window.addEventListener("message",function(e){   var d=e.data;   if(!d||d.type!=="duckcam:aspect"||!(d.w>0)||!(d.h>0))return;   AR={w:d.w,h:d.h}; fit(); }); f.addEventListener("load",function(){   try{ var a=f.contentWindow&&f.contentWindow.duckCamAspect; if(a&&a.w&&a.h){AR=a;fit();} }catch(e){} }); btn.addEventListener("click",function(){   f.src="/cam2/?t="+Date.now();   if(st)st.textContent="已重新加载"; }); window.addEventListener("resize",fit); fit(); })(); </script>
 </main>
 <script src="/logs.js"></script>
